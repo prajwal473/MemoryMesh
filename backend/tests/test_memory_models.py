@@ -7,11 +7,14 @@ import pytest
 from pydantic import ValidationError
 
 from app.models import (
+    ClaimIntent,
     ExtractedFact,
     ExtractionStatus,
     FactStatus,
     MemoryRecord,
     MemorySource,
+    TemporalBound,
+    TemporalPrecision,
 )
 
 
@@ -290,3 +293,88 @@ def test_original_text_is_immutable_after_creation() -> None:
 
     assert record.original_text == "I work at Acme Corp."
 
+
+def test_tentative_fact_status_and_temporal_bound_validation() -> None:
+    """FactStatus.TENTATIVE and precision-aware TemporalBound enforce invariants."""
+    month_bound = TemporalBound(
+        raw_expression="2026-03",
+        precision=TemporalPrecision.MONTH,
+        earliest=datetime(2026, 3, 1, 0, 0, tzinfo=timezone.utc),
+        latest=datetime(2026, 3, 31, 23, 59, 59, tzinfo=timezone.utc),
+    )
+    fact = ExtractedFact(
+        subject="user",
+        predicate="potential_location",
+        value="Delhi",
+        temporal_start=month_bound,
+        confidence=0.4,
+        status=FactStatus.TENTATIVE,
+    )
+    assert fact.status is FactStatus.TENTATIVE
+    assert fact.temporal_start is not None
+    assert fact.temporal_start.asserted_date is None
+
+    with pytest.raises(ValidationError):
+        TemporalBound(
+            raw_expression="2026-03",
+            precision=TemporalPrecision.MONTH,
+            asserted_date=datetime(2026, 3, 1, 0, 0, tzinfo=timezone.utc),
+        )
+
+    with pytest.raises(ValidationError):
+        TemporalBound(
+            raw_expression="2026-03",
+            precision=TemporalPrecision.MONTH,
+            earliest=datetime(2026, 3, 31, 0, 0, tzinfo=timezone.utc),
+            latest=datetime(2026, 3, 1, 0, 0, tzinfo=timezone.utc),
+        )
+
+
+def test_claim_intent_defaults_and_invariants() -> None:
+    """ExtractedFact defaults intent to ASSERT and rejects invalid intent/status pairs."""
+    default_fact = ExtractedFact(subject="user", predicate="employer", value="Google")
+    assert default_fact.intent is ClaimIntent.ASSERT
+    assert default_fact.status is FactStatus.ACTIVE
+
+    terminated = ExtractedFact(
+        subject="user",
+        predicate="employer",
+        value="Google",
+        intent=ClaimIntent.TERMINATE,
+        status=FactStatus.EXPIRED,
+    )
+    assert terminated.intent is ClaimIntent.TERMINATE
+
+    retracted = ExtractedFact(
+        subject="user",
+        predicate="employer",
+        value="Google",
+        intent=ClaimIntent.RETRACT,
+        status=FactStatus.RETRACTED,
+    )
+    assert retracted.intent is ClaimIntent.RETRACT
+
+    for bad_status in (FactStatus.ACTIVE, FactStatus.RETRACTED, FactStatus.TENTATIVE):
+        with pytest.raises(ValidationError):
+            ExtractedFact(
+                subject="user",
+                predicate="employer",
+                value="Google",
+                intent=ClaimIntent.TERMINATE,
+                status=bad_status,
+            )
+
+    for bad_status in (
+        FactStatus.ACTIVE,
+        FactStatus.EXPIRED,
+        FactStatus.SUPERSEDED,
+        FactStatus.TENTATIVE,
+    ):
+        with pytest.raises(ValidationError):
+            ExtractedFact(
+                subject="user",
+                predicate="employer",
+                value="Google",
+                intent=ClaimIntent.RETRACT,
+                status=bad_status,
+            )

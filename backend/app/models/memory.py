@@ -35,6 +35,24 @@ class FactStatus(StrEnum):
     CONFLICTING = "conflicting"
     EXPIRED = "expired"
     RETRACTED = "retracted"
+    TENTATIVE = "tentative"
+
+
+class ClaimIntent(StrEnum):
+    """Epistemic or lifecycle operation expressed by an extracted claim."""
+
+    ASSERT = "assert"
+    TERMINATE = "terminate"
+    RETRACT = "retract"
+
+
+class TemporalPrecision(StrEnum):
+    """Granularity of a temporal expression without fabricating missing details."""
+
+    EXACT = "exact"
+    MONTH = "month"
+    YEAR = "year"
+    UNKNOWN = "unknown"
 
 
 def _utc_now() -> datetime:
@@ -69,6 +87,34 @@ NonEmptyText = Annotated[str, AfterValidator(_validate_non_empty_text)]
 NonEmptyTerm = Annotated[str, AfterValidator(_validate_non_empty_term)]
 
 
+class TemporalBound(BaseModel):
+    """Precision-aware temporal bound distinguishing intervals from exact dates."""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    raw_expression: str | None = None
+    precision: TemporalPrecision = TemporalPrecision.UNKNOWN
+    asserted_date: AwareDatetime | None = None
+    earliest: AwareDatetime | None = None
+    latest: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> Self:
+        """Ensure interval boundaries and asserted_date match the declared precision."""
+        if (
+            self.earliest is not None
+            and self.latest is not None
+            and self.latest < self.earliest
+        ):
+            raise ValueError("latest must be on or after earliest.")
+        if (
+            self.precision is not TemporalPrecision.EXACT
+            and self.asserted_date is not None
+        ):
+            raise ValueError("asserted_date is only valid when precision is EXACT.")
+        return self
+
+
 class ExtractedFact(BaseModel):
     """Structured fact triple with temporal bounds and confidence metadata."""
 
@@ -80,19 +126,47 @@ class ExtractedFact(BaseModel):
     value: NonEmptyTerm
     valid_from: AwareDatetime | None = None
     valid_until: AwareDatetime | None = None
+    temporal_start: TemporalBound | None = None
+    temporal_end: TemporalBound | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
     status: FactStatus = FactStatus.ACTIVE
+    intent: ClaimIntent = ClaimIntent.ASSERT
     evidence: str | None = None
 
     @model_validator(mode="after")
     def validate_temporal_interval(self) -> Self:
-        """Ensure valid_until is strictly later than valid_from when both exist."""
+        """Ensure temporal bounds and intent/status invariants are consistent."""
         if (
             self.valid_from is not None
             and self.valid_until is not None
             and self.valid_until <= self.valid_from
         ):
             raise ValueError("valid_until must be later than valid_from.")
+        if (
+            self.temporal_start is not None
+            and self.temporal_end is not None
+            and self.temporal_start.earliest is not None
+            and self.temporal_end.latest is not None
+            and self.temporal_end.latest <= self.temporal_start.earliest
+        ):
+            raise ValueError("temporal_end must extend beyond temporal_start.")
+        if self.intent is ClaimIntent.TERMINATE and self.status in {
+            FactStatus.ACTIVE,
+            FactStatus.RETRACTED,
+            FactStatus.TENTATIVE,
+        }:
+            raise ValueError(
+                "TERMINATE intent cannot have ACTIVE, RETRACTED, or TENTATIVE status."
+            )
+        if self.intent is ClaimIntent.RETRACT and self.status in {
+            FactStatus.ACTIVE,
+            FactStatus.EXPIRED,
+            FactStatus.SUPERSEDED,
+            FactStatus.TENTATIVE,
+        }:
+            raise ValueError(
+                "RETRACT intent cannot have ACTIVE, EXPIRED, SUPERSEDED, or TENTATIVE status."
+            )
         return self
 
 
