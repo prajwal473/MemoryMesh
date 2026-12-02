@@ -7,3 +7,7 @@ __pycache__/
 htmlcov/
 *.log
 .DS_Store
+data/*.db*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
