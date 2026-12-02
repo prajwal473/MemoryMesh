@@ -378,3 +378,148 @@ def test_claim_intent_defaults_and_invariants() -> None:
                 intent=ClaimIntent.RETRACT,
                 status=bad_status,
             )
+
+
+def test_temporal_bound_precision_and_cross_field_consistency() -> None:
+    """TemporalBound and ExtractedFact enforce precision, full-unit, and cross-field rules."""
+    dt_mar_15 = datetime(2026, 3, 15, 0, 0, tzinfo=timezone.utc)
+    dt_apr_1 = datetime(2026, 4, 1, 0, 0, tzinfo=timezone.utc)
+    march_bound = TemporalBound(
+        raw_expression="2026-03",
+        precision=TemporalPrecision.MONTH,
+        earliest=datetime(2026, 3, 1, 0, 0, tzinfo=timezone.utc),
+        latest=datetime(2026, 3, 31, 23, 59, 59, tzinfo=timezone.utc),
+    )
+
+    with pytest.raises(ValidationError):
+        TemporalBound(precision=TemporalPrecision.UNKNOWN, earliest=dt_mar_15)
+
+    with pytest.raises(ValidationError):
+        TemporalBound(precision=TemporalPrecision.MONTH)
+
+    with pytest.raises(ValidationError):
+        TemporalBound(
+            precision=TemporalPrecision.EXACT,
+            asserted_date=dt_mar_15,
+            covers_full_unit=True,
+        )
+
+    # Cross-field ordering conflicts rejected
+    with pytest.raises(ValidationError):
+        ExtractedFact(
+            subject="user",
+            predicate="location",
+            value="Mumbai",
+            valid_from=dt_apr_1,
+            temporal_end=march_bound,
+        )
+
+    with pytest.raises(ValidationError):
+        ExtractedFact(
+            subject="user",
+            predicate="location",
+            value="Mumbai",
+            temporal_start=march_bound,
+            valid_until=datetime(2026, 2, 1, tzinfo=timezone.utc),
+        )
+
+    # Exact valid_from conflicts with non-EXACT temporal_start
+    with pytest.raises(ValidationError):
+        ExtractedFact(
+            subject="user",
+            predicate="location",
+            value="Mumbai",
+            valid_from=dt_mar_15,
+            temporal_start=march_bound,
+        )
+
+    # Assignment mutation of valid_from cannot silently diverge from temporal_start
+    exact_bound = TemporalBound(
+        raw_expression="2026-03-15",
+        precision=TemporalPrecision.EXACT,
+        asserted_date=dt_mar_15,
+        earliest=dt_mar_15,
+        latest=datetime(2026, 3, 15, 23, 59, 59, 999999, tzinfo=timezone.utc),
+    )
+    fact = ExtractedFact(
+        subject="user",
+        predicate="joined",
+        value="Acme",
+        valid_from=dt_mar_15,
+        temporal_start=exact_bound,
+    )
+    with pytest.raises(ValidationError):
+        fact.valid_from = dt_apr_1
+
+    # Zero-width exact point event allowed via temporal_start == temporal_end
+    point_bound = TemporalBound(
+        precision=TemporalPrecision.EXACT,
+        asserted_date=dt_mar_15,
+        earliest=dt_mar_15,
+        latest=dt_mar_15,
+    )
+    point_fact = ExtractedFact(
+        subject="user",
+        predicate="milestone",
+        value="Launch",
+        temporal_start=point_bound,
+        temporal_end=point_bound,
+        status=FactStatus.EXPIRED,
+    )
+    assert point_fact.temporal_start == point_bound
+
+
+def test_extracted_fact_is_ongoing_validation_and_defaults() -> None:
+    """ExtractedFact.is_ongoing defaults to None and forbids explicit end bounds when True."""
+    legacy_payload = {
+        "subject": "user",
+        "predicate": "employer",
+        "value": "Google",
+        "status": "active",
+    }
+    legacy_fact = ExtractedFact.model_validate(legacy_payload)
+    assert legacy_fact.is_ongoing is None
+
+    ongoing_with_unknown_end = ExtractedFact(
+        subject="user",
+        predicate="employer",
+        value="Google",
+        status=FactStatus.CONFLICTING,
+        temporal_end=TemporalBound(precision=TemporalPrecision.UNKNOWN),
+        is_ongoing=True,
+    )
+    assert ongoing_with_unknown_end.is_ongoing is True
+
+    explicit_not_ongoing = ExtractedFact(
+        subject="user",
+        predicate="employer",
+        value="Acme",
+        status=FactStatus.EXPIRED,
+        is_ongoing=False,
+    )
+    assert explicit_not_ongoing.is_ongoing is False
+
+    with pytest.raises(ValidationError):
+        ExtractedFact(
+            subject="user",
+            predicate="employer",
+            value="Google",
+            status=FactStatus.ACTIVE,
+            valid_until=datetime(2026, 5, 1, tzinfo=timezone.utc),
+            is_ongoing=True,
+        )
+
+    with pytest.raises(ValidationError):
+        ExtractedFact(
+            subject="user",
+            predicate="employer",
+            value="Google",
+            status=FactStatus.ACTIVE,
+            temporal_end=TemporalBound(
+                raw_expression="2026-05",
+                precision=TemporalPrecision.MONTH,
+                earliest=datetime(2026, 5, 1, tzinfo=timezone.utc),
+                latest=datetime(2026, 5, 31, 23, 59, 59, tzinfo=timezone.utc),
+            ),
+            is_ongoing=True,
+        )

@@ -97,10 +97,11 @@ class TemporalBound(BaseModel):
     asserted_date: AwareDatetime | None = None
     earliest: AwareDatetime | None = None
     latest: AwareDatetime | None = None
+    covers_full_unit: bool = False
 
     @model_validator(mode="after")
     def validate_bounds(self) -> Self:
-        """Ensure interval boundaries and asserted_date match the declared precision."""
+        """Ensure interval boundaries, asserted_date, and flags match precision."""
         if (
             self.earliest is not None
             and self.latest is not None
@@ -112,7 +113,69 @@ class TemporalBound(BaseModel):
             and self.asserted_date is not None
         ):
             raise ValueError("asserted_date is only valid when precision is EXACT.")
+        if self.precision is TemporalPrecision.UNKNOWN and (
+            self.asserted_date is not None
+            or self.earliest is not None
+            or self.latest is not None
+        ):
+            raise ValueError(
+                "UNKNOWN precision cannot contain asserted_date, earliest, or latest."
+            )
+        if (
+            self.precision is not TemporalPrecision.UNKNOWN
+            and self.asserted_date is None
+            and self.earliest is None
+            and self.latest is None
+        ):
+            raise ValueError(
+                "Non-UNKNOWN precision requires at least one datetime bound."
+            )
+        if self.covers_full_unit and self.precision not in {
+            TemporalPrecision.MONTH,
+            TemporalPrecision.YEAR,
+        }:
+            raise ValueError(
+                "covers_full_unit is only valid for MONTH or YEAR precision."
+            )
         return self
+
+
+def _resolve_effective_range(
+    bound: TemporalBound | None,
+    fallback_dt: AwareDatetime | None,
+) -> tuple[AwareDatetime | None, AwareDatetime | None, bool]:
+    """Resolve effective (earliest, latest, is_exact_point) and check same-side consistency."""
+    if bound is not None and bound.precision is not TemporalPrecision.UNKNOWN:
+        if fallback_dt is not None:
+            if bound.precision is not TemporalPrecision.EXACT:
+                raise ValueError(
+                    "Exact valid_from/valid_until conflicts with non-EXACT TemporalBound."
+                )
+            if bound.asserted_date is not None and fallback_dt != bound.asserted_date:
+                raise ValueError(
+                    "valid_from/valid_until must match TemporalBound.asserted_date."
+                )
+            if (
+                bound.earliest is not None and fallback_dt < bound.earliest
+            ) or (bound.latest is not None and fallback_dt > bound.latest):
+                raise ValueError(
+                    "valid_from/valid_until must fall within TemporalBound [earliest, latest]."
+                )
+
+        earliest = bound.earliest or bound.asserted_date or fallback_dt
+        latest = bound.latest or bound.asserted_date or earliest
+        is_exact_point = (
+            bound.precision is TemporalPrecision.EXACT
+            and earliest is not None
+            and latest is not None
+            and earliest == latest
+        )
+        return earliest, latest, is_exact_point
+
+    if fallback_dt is not None:
+        return fallback_dt, fallback_dt, True
+
+    return None, None, False
 
 
 class ExtractedFact(BaseModel):
@@ -131,25 +194,55 @@ class ExtractedFact(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
     status: FactStatus = FactStatus.ACTIVE
     intent: ClaimIntent = ClaimIntent.ASSERT
+    is_ongoing: bool | None = None
     evidence: str | None = None
 
     @model_validator(mode="after")
     def validate_temporal_interval(self) -> Self:
-        """Ensure temporal bounds and intent/status invariants are consistent."""
+        """Ensure temporal bounds, ongoing flag, and intent/status invariants hold."""
         if (
             self.valid_from is not None
             and self.valid_until is not None
             and self.valid_until <= self.valid_from
         ):
             raise ValueError("valid_until must be later than valid_from.")
-        if (
-            self.temporal_start is not None
-            and self.temporal_end is not None
-            and self.temporal_start.earliest is not None
-            and self.temporal_end.latest is not None
-            and self.temporal_end.latest <= self.temporal_start.earliest
+
+        if self.is_ongoing is True and (
+            self.valid_until is not None
+            or (
+                self.temporal_end is not None
+                and self.temporal_end.precision is not TemporalPrecision.UNKNOWN
+            )
         ):
-            raise ValueError("temporal_end must extend beyond temporal_start.")
+            raise ValueError(
+                "is_ongoing=True cannot coexist with valid_until or a known temporal_end."
+            )
+
+        start_earliest, start_latest, start_is_point = _resolve_effective_range(
+            self.temporal_start, self.valid_from
+        )
+        end_earliest, end_latest, end_is_point = _resolve_effective_range(
+            self.temporal_end, self.valid_until
+        )
+
+        if start_earliest is not None and end_latest is not None:
+            if end_latest < start_earliest:
+                raise ValueError("temporal_end cannot precede temporal_start.")
+            is_zero_width_point = (
+                start_is_point
+                and end_is_point
+                and start_earliest == end_latest
+                and self.valid_from is None
+                and self.valid_until is None
+            )
+            if (
+                end_latest == start_earliest
+                and not is_zero_width_point
+                and start_latest == start_earliest
+                and end_earliest == end_latest
+            ):
+                raise ValueError("temporal_end must extend beyond temporal_start.")
+
         if self.intent is ClaimIntent.TERMINATE and self.status in {
             FactStatus.ACTIVE,
             FactStatus.RETRACTED,
