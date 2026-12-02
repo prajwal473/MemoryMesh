@@ -178,6 +178,79 @@ def _resolve_effective_range(
     return None, None, False
 
 
+def _validate_temporal_interval_fields(
+    *,
+    valid_from: AwareDatetime | None,
+    valid_until: AwareDatetime | None,
+    temporal_start: TemporalBound | None,
+    temporal_end: TemporalBound | None,
+    is_ongoing: bool | None,
+) -> None:
+    """Validate temporal bounds, zero-width point rules, and ongoing invariants."""
+    if valid_from is not None and valid_until is not None and valid_until <= valid_from:
+        raise ValueError("valid_until must be later than valid_from.")
+
+    if is_ongoing is True and (
+        valid_until is not None
+        or (
+            temporal_end is not None
+            and temporal_end.precision is not TemporalPrecision.UNKNOWN
+        )
+    ):
+        raise ValueError(
+            "is_ongoing=True cannot coexist with valid_until or a known temporal_end."
+        )
+
+    start_earliest, start_latest, start_is_point = _resolve_effective_range(
+        temporal_start, valid_from
+    )
+    end_earliest, end_latest, end_is_point = _resolve_effective_range(
+        temporal_end, valid_until
+    )
+
+    if start_earliest is not None and end_latest is not None:
+        if end_latest < start_earliest:
+            raise ValueError("temporal_end cannot precede temporal_start.")
+        is_zero_width_point = (
+            start_is_point
+            and end_is_point
+            and start_earliest == end_latest
+            and valid_from is None
+            and valid_until is None
+        )
+        if (
+            end_latest == start_earliest
+            and not is_zero_width_point
+            and start_latest == start_earliest
+            and end_earliest == end_latest
+        ):
+            raise ValueError("temporal_end must extend beyond temporal_start.")
+
+
+def _validate_intent_status_combination(
+    intent: ClaimIntent,
+    status: FactStatus,
+) -> None:
+    """Validate ClaimIntent against FactStatus lifecycle rules."""
+    if intent is ClaimIntent.TERMINATE and status in {
+        FactStatus.ACTIVE,
+        FactStatus.RETRACTED,
+        FactStatus.TENTATIVE,
+    }:
+        raise ValueError(
+            "TERMINATE intent cannot have ACTIVE, RETRACTED, or TENTATIVE status."
+        )
+    if intent is ClaimIntent.RETRACT and status in {
+        FactStatus.ACTIVE,
+        FactStatus.EXPIRED,
+        FactStatus.SUPERSEDED,
+        FactStatus.TENTATIVE,
+    }:
+        raise ValueError(
+            "RETRACT intent cannot have ACTIVE, EXPIRED, SUPERSEDED, or TENTATIVE status."
+        )
+
+
 class ExtractedFact(BaseModel):
     """Structured fact triple with temporal bounds and confidence metadata."""
 
@@ -200,66 +273,14 @@ class ExtractedFact(BaseModel):
     @model_validator(mode="after")
     def validate_temporal_interval(self) -> Self:
         """Ensure temporal bounds, ongoing flag, and intent/status invariants hold."""
-        if (
-            self.valid_from is not None
-            and self.valid_until is not None
-            and self.valid_until <= self.valid_from
-        ):
-            raise ValueError("valid_until must be later than valid_from.")
-
-        if self.is_ongoing is True and (
-            self.valid_until is not None
-            or (
-                self.temporal_end is not None
-                and self.temporal_end.precision is not TemporalPrecision.UNKNOWN
-            )
-        ):
-            raise ValueError(
-                "is_ongoing=True cannot coexist with valid_until or a known temporal_end."
-            )
-
-        start_earliest, start_latest, start_is_point = _resolve_effective_range(
-            self.temporal_start, self.valid_from
+        _validate_temporal_interval_fields(
+            valid_from=self.valid_from,
+            valid_until=self.valid_until,
+            temporal_start=self.temporal_start,
+            temporal_end=self.temporal_end,
+            is_ongoing=self.is_ongoing,
         )
-        end_earliest, end_latest, end_is_point = _resolve_effective_range(
-            self.temporal_end, self.valid_until
-        )
-
-        if start_earliest is not None and end_latest is not None:
-            if end_latest < start_earliest:
-                raise ValueError("temporal_end cannot precede temporal_start.")
-            is_zero_width_point = (
-                start_is_point
-                and end_is_point
-                and start_earliest == end_latest
-                and self.valid_from is None
-                and self.valid_until is None
-            )
-            if (
-                end_latest == start_earliest
-                and not is_zero_width_point
-                and start_latest == start_earliest
-                and end_earliest == end_latest
-            ):
-                raise ValueError("temporal_end must extend beyond temporal_start.")
-
-        if self.intent is ClaimIntent.TERMINATE and self.status in {
-            FactStatus.ACTIVE,
-            FactStatus.RETRACTED,
-            FactStatus.TENTATIVE,
-        }:
-            raise ValueError(
-                "TERMINATE intent cannot have ACTIVE, RETRACTED, or TENTATIVE status."
-            )
-        if self.intent is ClaimIntent.RETRACT and self.status in {
-            FactStatus.ACTIVE,
-            FactStatus.EXPIRED,
-            FactStatus.SUPERSEDED,
-            FactStatus.TENTATIVE,
-        }:
-            raise ValueError(
-                "RETRACT intent cannot have ACTIVE, EXPIRED, SUPERSEDED, or TENTATIVE status."
-            )
+        _validate_intent_status_combination(self.intent, self.status)
         return self
 
 
