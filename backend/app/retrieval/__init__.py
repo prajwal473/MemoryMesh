@@ -1,1 +1,65 @@
-"""Retrieval package for MemoryMesh."""
+"""Retrieval models, deterministic query parsing, ranking, and engine for MemoryMesh."""
+
+from app.retrieval.engine import (
+    CandidateBundle,
+    CandidateRetriever,
+    MemoryRetrievalService,
+    RetrievedCandidateFact,
+    SQLiteCandidateRetriever,
+)
+from app.retrieval.models import (
+    SCORE_WEIGHT_CONFLICT,
+    SCORE_WEIGHT_LEXICAL,
+    SCORE_WEIGHT_PREDICATE,
+    SCORE_WEIGHT_STATUS,
+    SCORE_WEIGHT_SUBJECT,
+    SCORE_WEIGHT_TEMPORAL,
+    FactTemporalClassification,
+    RetrievalAnswerability,
+    RetrievalQuery,
+    RetrievalResult,
+    RetrievalWarning,
+    RetrievedConflictContext,
+    RetrievedFactItem,
+    ScoreBreakdown,
+    TemporalConstraint,
+    TemporalIntent,
+)
+from app.retrieval.query_parser import parse_retrieval_query
+from app.retrieval.ranking import (
+    TemporalAssessment,
+    classify_fact_temporally,
+    is_resolved_conflict_loser,
+    ranking_sort_key,
+    sort_retrieved_items,
+)
+
+__all__ = [
+    "CandidateBundle",
+    "CandidateRetriever",
+    "FactTemporalClassification",
+    "MemoryRetrievalService",
+    "RetrievalAnswerability",
+    "RetrievalQuery",
+    "RetrievalResult",
+    "RetrievalWarning",
+    "RetrievedCandidateFact",
+    "RetrievedConflictContext",
+    "RetrievedFactItem",
+    "SCORE_WEIGHT_CONFLICT",
+    "SCORE_WEIGHT_LEXICAL",
+    "SCORE_WEIGHT_PREDICATE",
+    "SCORE_WEIGHT_STATUS",
+    "SCORE_WEIGHT_SUBJECT",
+    "SCORE_WEIGHT_TEMPORAL",
+    "SQLiteCandidateRetriever",
+    "ScoreBreakdown",
+    "TemporalAssessment",
+    "TemporalConstraint",
+    "TemporalIntent",
+    "classify_fact_temporally",
+    "is_resolved_conflict_loser",
+    "parse_retrieval_query",
+    "ranking_sort_key",
+    "sort_retrieved_items",
+]
