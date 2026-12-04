@@ -11,3 +11,5 @@ data/*.db*
 *.sqlite
 *.sqlite3
 *.sqlite3-*
+artifacts/
+evaluation_artifacts/
