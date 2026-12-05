@@ -1203,3 +1203,96 @@ def test_audit_remediation_warning_only_newly_undefined_and_missing_metric_findi
     assert any("WARNING [NEWLY_UNDEFINED] [exact_case_outcome_match_rate]" in f for f in cmp.regression_findings)
     assert any("WARNING [MISSING_METRIC] [citation_recall]" in f for f in cmp.regression_findings)
 
+
+def test_source_fingerprint_ignores_unborn_ancestor_repo_for_explicit_repo_root(
+    tmp_path: Path,
+) -> None:
+    """Explicit repo_root must not climb into an unrelated unborn ancestor Git repository."""
+    parent_repo = tmp_path / "ancestor_unborn_repo"
+    parent_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(parent_repo), check=True, capture_output=True)
+    (parent_repo / "stray_home_file.txt").write_text("untracked\n", encoding="utf-8")
+
+    nested_non_git = parent_repo / "sub" / "non_git"
+    nested_non_git.mkdir(parents=True)
+
+    fp = capture_source_fingerprint(repo_root=nested_non_git)
+    assert fp.working_tree_state is GitWorkingTreeState.UNAVAILABLE
+    assert fp.has_uncommitted_changes is None
+    assert fp.verified_commit_sha is None
+    assert fp.unavailable_reason == "not_a_git_repository"
+
+
+def test_source_fingerprint_ignores_inherited_git_override_env_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inherited GIT_DIR/GIT_WORK_TREE env vars must not hijack fingerprinting."""
+    external_repo = tmp_path / "external_repo"
+    external_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(external_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(external_repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(external_repo), check=True)
+    (external_repo / "file.txt").write_text("committed\n", encoding="utf-8")
+    subprocess.run(["git", "add", "file.txt"], cwd=str(external_repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(external_repo), check=True, capture_output=True)
+
+    non_git = tmp_path / "isolated_non_git"
+    non_git.mkdir()
+
+    monkeypatch.setenv("GIT_DIR", str(external_repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(external_repo))
+
+    fp = capture_source_fingerprint(repo_root=non_git)
+    assert fp.working_tree_state is GitWorkingTreeState.UNAVAILABLE
+    assert fp.unavailable_reason == "not_a_git_repository"
+
+
+def test_source_fingerprint_discovers_clean_repo_from_subdirectory_when_repo_root_is_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calling capture_source_fingerprint(repo_root=None) from a subdirectory discovers parent clean repo."""
+    clean_repo = tmp_path / "clean_repo"
+    clean_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(clean_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(clean_repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(clean_repo), check=True)
+    sub = clean_repo / "backend"
+    sub.mkdir()
+    (sub / "module.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "backend/module.py"], cwd=str(clean_repo), check=True)
+    subprocess.run(["git", "commit", "-m", "clean init"], cwd=str(clean_repo), check=True, capture_output=True)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(clean_repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip().lower()
+
+    # Explicit repo_root on a linked git worktree (.git file directly inside root) also succeeds
+    wt_dir = tmp_path / "linked_worktree"
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(wt_dir), head_sha],
+        cwd=str(clean_repo),
+        check=True,
+        capture_output=True,
+    )
+    assert (wt_dir / ".git").is_file()
+    fp_wt = capture_source_fingerprint(repo_root=wt_dir)
+    assert fp_wt.working_tree_state is GitWorkingTreeState.CLEAN
+    assert fp_wt.verified_commit_sha == head_sha
+
+    # Also prove inherited GIT_DIR/GIT_WORK_TREE pointing elsewhere do not redirect repo_root=None
+    other_non_git = tmp_path / "other"
+    other_non_git.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(other_non_git / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other_non_git))
+    monkeypatch.chdir(sub)
+
+    fp = capture_source_fingerprint()
+    assert fp.working_tree_state is GitWorkingTreeState.CLEAN
+    assert fp.has_uncommitted_changes is False
+    assert fp.verified_commit_sha == head_sha
+

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -638,11 +639,36 @@ class EvaluationReport(BaseModel):
         return self
 
 
-def _run_git(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str] | None:
+_GIT_OVERRIDE_ENV_VARS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CEILING_DIRECTORIES",
+)
+
+
+def _run_git(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    ceiling_dirs: Sequence[Path] = (),
+) -> subprocess.CompletedProcess[str] | None:
+    env = dict(os.environ)
+    for var in _GIT_OVERRIDE_ENV_VARS:
+        env.pop(var, None)
+    if ceiling_dirs:
+        deduped = tuple(dict.fromkeys(str(p) for p in ceiling_dirs))
+        env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(deduped)
     try:
         return subprocess.run(
             ["git", *args],
             cwd=str(cwd),
+            env=env,
             capture_output=True,
             text=True,
             timeout=5,
@@ -668,8 +694,9 @@ def capture_source_fingerprint(
             unavailable_reason="git_disabled",
         )
 
-    cwd = Path(repo_root) if repo_root is not None else Path.cwd()
-    if not cwd.exists():
+    explicit_root = repo_root is not None
+    raw_cwd = Path(repo_root) if repo_root is not None else Path.cwd()
+    if not raw_cwd.exists() or not raw_cwd.is_dir():
         return SourceFingerprint(
             working_tree_state=GitWorkingTreeState.UNAVAILABLE,
             has_uncommitted_changes=None,
@@ -677,7 +704,31 @@ def capture_source_fingerprint(
             unavailable_reason="not_a_git_repository",
         )
 
-    inside = _run_git(["rev-parse", "--is-inside-work-tree"], cwd=cwd)
+    ceiling_dirs: tuple[Path, ...] = ()
+    if explicit_root:
+        try:
+            cwd = raw_cwd.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return SourceFingerprint(
+                working_tree_state=GitWorkingTreeState.UNAVAILABLE,
+                has_uncommitted_changes=None,
+                source_label="git-unavailable (not_a_git_repository)",
+                unavailable_reason="not_a_git_repository",
+            )
+        norm_cwd = os.path.normcase(str(cwd))
+        ceiling_dirs = tuple(
+            p
+            for p in dict.fromkeys((raw_cwd.parent, cwd.parent))
+            if os.path.normcase(str(p)) != norm_cwd
+        )
+    else:
+        cwd = raw_cwd
+
+    inside = _run_git(
+        ["rev-parse", "--is-inside-work-tree"],
+        cwd=cwd,
+        ceiling_dirs=ceiling_dirs,
+    )
     if inside is None:
         return SourceFingerprint(
             working_tree_state=GitWorkingTreeState.UNAVAILABLE,
@@ -693,7 +744,44 @@ def capture_source_fingerprint(
             unavailable_reason="not_a_git_repository",
         )
 
-    status_proc = _run_git(["status", "--porcelain=v1"], cwd=cwd)
+    if explicit_root:
+        toplevel_proc = _run_git(
+            ["rev-parse", "--show-toplevel"],
+            cwd=cwd,
+            ceiling_dirs=ceiling_dirs,
+        )
+        if toplevel_proc is None or toplevel_proc.returncode != 0:
+            return SourceFingerprint(
+                working_tree_state=GitWorkingTreeState.UNAVAILABLE,
+                has_uncommitted_changes=None,
+                source_label="git-unavailable (not_a_git_repository)",
+                unavailable_reason="not_a_git_repository",
+            )
+        raw_toplevel = toplevel_proc.stdout.strip()
+        if not raw_toplevel:
+            return SourceFingerprint(
+                working_tree_state=GitWorkingTreeState.UNAVAILABLE,
+                has_uncommitted_changes=None,
+                source_label="git-unavailable (not_a_git_repository)",
+                unavailable_reason="not_a_git_repository",
+            )
+        try:
+            resolved_toplevel = Path(raw_toplevel).resolve(strict=True)
+        except (OSError, RuntimeError):
+            resolved_toplevel = Path(raw_toplevel).resolve(strict=False)
+        if os.path.normcase(str(resolved_toplevel)) != os.path.normcase(str(cwd)):
+            return SourceFingerprint(
+                working_tree_state=GitWorkingTreeState.UNAVAILABLE,
+                has_uncommitted_changes=None,
+                source_label="git-unavailable (not_a_git_repository)",
+                unavailable_reason="not_a_git_repository",
+            )
+
+    status_proc = _run_git(
+        ["status", "--porcelain=v1"],
+        cwd=cwd,
+        ceiling_dirs=ceiling_dirs,
+    )
     if status_proc is None or status_proc.returncode != 0:
         return SourceFingerprint(
             working_tree_state=GitWorkingTreeState.UNAVAILABLE,
@@ -702,7 +790,11 @@ def capture_source_fingerprint(
             unavailable_reason="git_status_failed",
         )
 
-    head_proc = _run_git(["rev-parse", "HEAD"], cwd=cwd)
+    head_proc = _run_git(
+        ["rev-parse", "HEAD"],
+        cwd=cwd,
+        ceiling_dirs=ceiling_dirs,
+    )
     raw_head = head_proc.stdout.strip().lower() if head_proc and head_proc.returncode == 0 else None
     valid_head = raw_head if raw_head and _HEX_SHA_RE.match(raw_head) else None
 
